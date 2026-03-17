@@ -1,13 +1,10 @@
 """
-Pairs Trading (Statistical Arbitrage) Backtesting System
-=========================================================
-Stocks: HDFC Bank (HDFCBANK.NS) vs ICICI Bank (ICICIBANK.NS)
-Strategy: Mean-reversion on the cointegrated spread
+Pairs Trading (Statistical Arbitrage) Backtest
+HDFC Bank vs ICICI Bank — mean-reversion on the cointegrated spread
 
-The core idea: two stocks in the same sector tend to move together over time.
-When the spread between them deviates significantly from its mean, we bet on
-it reverting back. This is a market-neutral strategy — we're long one stock
-and short the other, so broad market moves cancel out.
+Both stocks are in the same sector and tend to move together. When the spread
+between them drifts too far from its mean, we bet on it coming back. Long one,
+short the other, so broad market moves mostly cancel out.
 """
 
 import argparse
@@ -16,7 +13,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend — saves to file without blocking
+matplotlib.use("Agg")
 
 import numpy as np
 import pandas as pd
@@ -39,54 +36,31 @@ def fetch_data(ticker1: str, ticker2: str, period: str = "3y",
                start: str = None, end: str = None) -> pd.DataFrame:
     """
     Download daily closing prices for two stocks using yfinance.
+    Results are cached to price_data.csv — pass refresh=True to re-download.
 
-    Uses a local CSV cache (price_data.csv) to avoid hitting the API on every
-    run. Pass refresh=True (or --refresh on the CLI) to re-download fresh data.
+    3 years gives enough data for reliable cointegration testing (needs 250+
+    observations) and enough trade cycles to be meaningful.
 
-    Optional --start / --end flags let you filter to a custom date range.
-    If only --start is given, data runs from that date to the latest available.
-    If only --end is given, data runs from the earliest available to that date.
-
-    We fetch 3 years of data to have enough history for:
-    - Reliable cointegration testing (needs 250+ observations)
-    - Meaningful backtesting with multiple trade cycles
-
-    Returns a DataFrame with columns named after each ticker's short name.
-    Missing data (holidays, delistings) is forward-filled then back-filled
-    so we never have NaN gaps that would break our calculations.
+    Optional start/end let you filter to a specific date range after loading.
+    Missing data is forward-filled then back-filled to avoid NaN gaps.
     """
-    print("=" * 60)
-    print("STEP 1: Fetching Data")
-    print("=" * 60)
+    print("\n--- fetching data ---")
 
-    # Use cached CSV if it exists and refresh wasn't requested
     if not refresh and os.path.exists(DATA_CSV):
         df = pd.read_csv(DATA_CSV, index_col="Date", parse_dates=True)
         print(f"  Loaded from cache: {DATA_CSV}")
     else:
-        # Download both tickers in a single call (more reliable than separate calls)
         raw = yf.download([ticker1, ticker2], period=period, auto_adjust=True)
-
-        # yfinance returns MultiIndex columns: (Price, Ticker)
-        # Extract the Close prices for each ticker
         close = raw["Close"]
         df = pd.DataFrame({
             "HDFC": close[ticker1],
             "ICICI": close[ticker2]
         })
-
-        # Handle missing data: forward-fill first (carry last known price),
-        # then back-fill any remaining leading NaNs
         df = df.ffill().bfill()
-
-        # Drop any rows that are still NaN (shouldn't happen, but safety net)
         df = df.dropna()
-
-        # Save to CSV for future runs
         df.to_csv(DATA_CSV)
-        print(f"  Downloaded fresh data and saved to: {DATA_CSV}")
+        print(f"  saved to {DATA_CSV}")
 
-    # Apply optional date range filter
     if start:
         df = df.loc[start:]
     if end:
@@ -110,34 +84,26 @@ def fetch_data(ticker1: str, ticker2: str, period: str = "3y",
 
 def test_cointegration(df: pd.DataFrame) -> float:
     """
-    Run the Engle-Granger cointegration test.
+    Engle-Granger cointegration test.
 
-    Cointegration means: even though both stocks are non-stationary individually
-    (prices wander randomly), there exists a LINEAR COMBINATION of them that IS
-    stationary. In plain terms — they may drift apart temporarily, but they
-    always come back together. This is what makes pairs trading work.
+    Both stocks are non-stationary on their own (prices wander), but if a linear
+    combination of them IS stationary, the pair is cointegrated — they may drift
+    apart temporarily but always come back. That's the whole basis for this trade.
 
-    The null hypothesis is "no cointegration". If p-value < 0.05, we reject
-    the null and conclude the pair IS cointegrated.
+    Null hypothesis: no cointegration. p < 0.05 means the pair passes.
     """
-    print("=" * 60)
-    print("STEP 2: Cointegration Test (Engle-Granger)")
-    print("=" * 60)
+    print("\n--- cointegration test (Engle-Granger) ---")
 
-    # coint() runs a two-step Engle-Granger test:
-    #   1. Regress HDFC on ICICI
-    #   2. Test if the residuals are stationary (ADF test on residuals)
+    # Two-step test: regress HDFC on ICICI, then ADF test on the residuals
     score, p_value, _ = coint(df["HDFC"], df["ICICI"])
 
     print(f"  Test statistic: {score:.4f}")
     print(f"  P-value: {p_value:.4f}")
 
     if p_value < 0.05:
-        print("  ✓ Result: Pair IS cointegrated (p < 0.05)")
-        print("    → The spread is mean-reverting. Strategy is viable.")
+        print("  cointegrated (p < 0.05) — spread should mean-revert")
     else:
-        print("  ✗ Result: Pair is NOT cointegrated (p >= 0.05)")
-        print("    → WARNING: Strategy may not work well. Spread may not revert.")
+        print("  NOT cointegrated (p >= 0.05) — spread may not revert, be careful")
     print()
 
     return p_value
@@ -149,27 +115,21 @@ def test_cointegration(df: pd.DataFrame) -> float:
 
 def calculate_hedge_ratio(df: pd.DataFrame) -> float:
     """
-    Calculate the hedge ratio using OLS regression: HDFC = β × ICICI + ε
+    OLS regression to find the hedge ratio β: HDFC = α + β × ICICI + ε
 
-    The hedge ratio (β) tells us how many shares of ICICI to trade for every
-    share of HDFC. For example, if β = 1.3, then for every 1 share of HDFC
-    we go long, we short 1.3 shares of ICICI (or vice versa).
-
-    This makes the combined position dollar-neutral to common market movements.
+    β tells us how many shares of ICICI to trade per share of HDFC to keep
+    the combined position neutral to common market movements.
     """
-    print("=" * 60)
-    print("STEP 3: Hedge Ratio (OLS Regression)")
-    print("=" * 60)
+    print("\n--- hedge ratio (OLS) ---")
 
-    # Add constant for the intercept term: HDFC = α + β × ICICI + ε
     X = add_constant(df["ICICI"])
     model = OLS(df["HDFC"], X).fit()
-    hedge_ratio = model.params.iloc[1]  # β coefficient
+    hedge_ratio = model.params.iloc[1]
 
     print(f"  Regression: HDFC = {model.params.iloc[0]:.4f} + {hedge_ratio:.4f} × ICICI")
     print(f"  Hedge Ratio (β): {hedge_ratio:.4f}")
     print(f"  R-squared: {model.rsquared:.4f}")
-    print(f"  Interpretation: For every 1 share of HDFC, hedge with {hedge_ratio:.2f} shares of ICICI")
+    print(f"  -> 1 share HDFC hedged with {hedge_ratio:.2f} shares ICICI")
     print()
 
     return hedge_ratio
@@ -181,22 +141,17 @@ def calculate_hedge_ratio(df: pd.DataFrame) -> float:
 
 def calculate_spread(df: pd.DataFrame, hedge_ratio: float) -> pd.Series:
     """
-    Calculate the spread: Spread = HDFC - (β × ICICI)
+    Spread = HDFC − (β × ICICI)
 
-    The spread represents the "mispricing" between the two stocks.
-    If the pair is truly cointegrated, this spread should be stationary —
-    meaning it fluctuates around a stable mean and always reverts back.
-
-    We verify stationarity with the Augmented Dickey-Fuller (ADF) test.
+    This is the "mispricing" signal. If the pair is cointegrated, the spread
+    should be stationary — fluctuating around a stable mean. We verify this
+    with an ADF test before trusting the strategy.
     """
-    print("=" * 60)
-    print("STEP 4: Spread Calculation & Stationarity Test")
-    print("=" * 60)
+    print("\n--- spread + stationarity check ---")
 
     spread = df["HDFC"] - hedge_ratio * df["ICICI"]
 
-    # ADF test: null hypothesis is "series has a unit root" (non-stationary)
-    # If p-value < 0.05, we reject the null → spread IS stationary
+    # ADF test: reject the unit root hypothesis → spread is stationary
     adf_result = adfuller(spread.dropna())
     adf_stat, adf_pvalue = adf_result[0], adf_result[1]
 
@@ -208,9 +163,9 @@ def calculate_spread(df: pd.DataFrame, hedge_ratio: float) -> pd.Series:
     print(f"    P-value: {adf_pvalue:.4f}")
 
     if adf_pvalue < 0.05:
-        print("    ✓ Spread IS stationary — mean-reversion strategy is justified")
+        print("    spread is stationary, good")
     else:
-        print("    ✗ Spread is NOT stationary — proceed with caution")
+        print("    spread not stationary, proceed with caution")
     print()
 
     return spread
@@ -222,25 +177,16 @@ def calculate_spread(df: pd.DataFrame, hedge_ratio: float) -> pd.Series:
 
 def calculate_zscore(spread: pd.Series, window: int = 25) -> pd.Series:
     """
-    Calculate the rolling Z-Score of the spread.
+    Rolling Z-Score = (Spread − Rolling Mean) / Rolling Std Dev
 
-    Z-Score = (Spread - Rolling Mean) / Rolling Std Dev
-
-    This normalizes the spread so we can set universal thresholds.
-    A Z-Score of +2 means the spread is 2 standard deviations ABOVE its
-    recent mean (HDFC is relatively expensive vs ICICI).
-    A Z-Score of -2 means HDFC is relatively cheap vs ICICI.
-
-    Window of 25 days ≈ 1 trading month. This balances responsiveness
-    (detecting mispricings quickly) with stability (avoiding noise).
+    Normalizes the spread so we can use fixed thresholds. +2 means HDFC is
+    expensive relative to ICICI; -2 means it's cheap. Window of 25 days (~1
+    trading month) balances responsiveness with noise resistance.
     """
-    print("=" * 60)
-    print("STEP 5: Z-Score Calculation")
-    print("=" * 60)
+    print("\n--- z-score ---")
 
     rolling_mean = spread.rolling(window=window).mean()
     rolling_std = spread.rolling(window=window).std()
-
     zscore = (spread - rolling_mean) / rolling_std
 
     print(f"  Rolling window: {window} days")
@@ -257,28 +203,17 @@ def calculate_zscore(spread: pd.Series, window: int = 25) -> pd.Series:
 
 def generate_signals(zscore: pd.Series, entry_threshold: float = 2.0) -> pd.Series:
     """
-    Generate trading signals based on Z-Score thresholds.
+    Entry/exit logic based on Z-Score thresholds.
 
-    Rules:
-    - Z-Score < -2  → GO LONG the spread  (buy HDFC, sell ICICI)
-      Rationale: spread is unusually low, expect it to increase
-    - Z-Score > +2  → GO SHORT the spread (sell HDFC, buy ICICI)
-      Rationale: spread is unusually high, expect it to decrease
-    - Z-Score crosses 0 → EXIT (close all positions)
-      Rationale: spread has reverted to mean, take profit
+    Z < -2  → long spread (buy HDFC, sell ICICI) — spread is unusually low
+    Z > +2  → short spread (sell HDFC, buy ICICI) — spread is unusually high
+    Z crosses 0 → exit — spread reverted, take profit
 
-    Position values:
-     +1 = long spread (long HDFC, short ICICI)
-     -1 = short spread (short HDFC, long ICICI)
-      0 = no position (flat)
+    Position values: +1 = long, -1 = short, 0 = flat
     """
-    print("=" * 60)
-    print("STEP 6: Generating Trading Signals")
-    print("=" * 60)
+    print("\n--- generating signals ---")
 
     positions = pd.Series(index=zscore.index, data=0.0)
-
-    # Track current position state as we iterate through time
     current_position = 0.0
 
     for i in range(len(zscore)):
@@ -288,14 +223,11 @@ def generate_signals(zscore: pd.Series, entry_threshold: float = 2.0) -> pd.Seri
             positions.iloc[i] = 0.0
             continue
 
-        # Entry conditions: only enter if we're currently flat
         if current_position == 0:
             if z < -entry_threshold:
-                current_position = 1.0   # Long spread
+                current_position = 1.0
             elif z > entry_threshold:
-                current_position = -1.0  # Short spread
-
-        # Exit condition: Z-Score crosses zero (mean reversion achieved)
+                current_position = -1.0
         elif current_position == 1.0 and z >= 0:
             current_position = 0.0
         elif current_position == -1.0 and z <= 0:
@@ -303,7 +235,6 @@ def generate_signals(zscore: pd.Series, entry_threshold: float = 2.0) -> pd.Seri
 
         positions.iloc[i] = current_position
 
-    # Count trades (a trade = any position change)
     position_changes = positions.diff().fillna(0)
     num_entries = (position_changes != 0).sum()
     long_entries = ((positions == 1) & (positions.shift(1) != 1)).sum()
@@ -326,50 +257,29 @@ def generate_signals(zscore: pd.Series, entry_threshold: float = 2.0) -> pd.Seri
 
 def backtest(df: pd.DataFrame, spread: pd.Series, positions: pd.Series) -> dict:
     """
-    Calculate strategy performance metrics.
+    Calculate P&L and performance metrics.
 
-    P&L Calculation:
-    - Daily P&L = Position(t-1) × (Spread(t) - Spread(t-1))
-    - If we're long the spread and it goes up, we profit
-    - If we're short the spread and it goes down, we profit
-
-    We use spread CHANGES (not raw returns) because the spread itself
-    is the thing we're trading. The position is taken at end of day
-    and held until the next signal.
+    Daily P&L = position(t-1) × spread_change(t)
+    Positions are shifted by 1 since we enter at close and earn from the next day.
+    Sharpe is calculated only on days we're actually in the market.
     """
-    print("=" * 60)
-    print("STEP 7: Backtesting Results")
-    print("=" * 60)
+    print("\n--- backtest ---")
 
-    # Daily spread changes
     spread_changes = spread.diff()
-
-    # Daily P&L: yesterday's position × today's spread change
-    # We shift positions by 1 because we enter at close, so the P&L
-    # accrues starting from the NEXT day
     daily_pnl = positions.shift(1) * spread_changes
     daily_pnl = daily_pnl.fillna(0)
-
-    # Cumulative P&L
     cumulative_pnl = daily_pnl.cumsum()
 
-    # --- Performance Metrics ---
-
-    # Sharpe Ratio (annualized)
-    # Only count days we're in the market to avoid diluting the ratio
     trading_days_pnl = daily_pnl[positions.shift(1) != 0]
     if len(trading_days_pnl) > 0 and trading_days_pnl.std() > 0:
         sharpe = (trading_days_pnl.mean() / trading_days_pnl.std()) * np.sqrt(252)
     else:
         sharpe = 0.0
 
-    # Max Drawdown
     running_max = cumulative_pnl.cummax()
     drawdown = cumulative_pnl - running_max
     max_drawdown = drawdown.min()
 
-    # Win Rate: percentage of complete trades that were profitable
-    # A "trade" = entry to exit, so we group by continuous position blocks
     trades = _extract_trades(positions, spread)
     if len(trades) > 0:
         winning_trades = sum(1 for t in trades if t > 0)
@@ -378,7 +288,6 @@ def backtest(df: pd.DataFrame, spread: pd.Series, positions: pd.Series) -> dict:
         winning_trades = 0
         win_rate = 0.0
 
-    # Total return as percentage of initial spread value
     total_pnl = cumulative_pnl.iloc[-1]
 
     results = {
@@ -395,7 +304,7 @@ def backtest(df: pd.DataFrame, spread: pd.Series, positions: pd.Series) -> dict:
     print(f"  Total P&L: ₹{total_pnl:.2f}")
     print(f"  Sharpe Ratio (annualized): {sharpe:.2f}")
     print(f"  Max Drawdown: ₹{max_drawdown:.2f}")
-    print(f"  Number of round-trip trades: {len(trades)}")
+    print(f"  Trades (round-trip): {len(trades)}")
     print(f"  Winning trades: {winning_trades} / {len(trades)}")
     print(f"  Win Rate: {win_rate:.1f}%")
     print()
@@ -404,13 +313,7 @@ def backtest(df: pd.DataFrame, spread: pd.Series, positions: pd.Series) -> dict:
 
 
 def _extract_trades(positions: pd.Series, spread: pd.Series) -> list:
-    """
-    Extract individual round-trip trade P&Ls.
-
-    A round-trip trade starts when we enter a position (0 → ±1)
-    and ends when we exit (±1 → 0). The P&L of each trade is
-    the spread change during the holding period, adjusted for direction.
-    """
+    """P&L for each round-trip trade (entry to exit)."""
     trades = []
     entry_spread = None
     entry_direction = 0
@@ -419,12 +322,9 @@ def _extract_trades(positions: pd.Series, spread: pd.Series) -> list:
         prev_pos = positions.iloc[i - 1]
         curr_pos = positions.iloc[i]
 
-        # Detect entry: flat → positioned
         if prev_pos == 0 and curr_pos != 0:
             entry_spread = spread.iloc[i]
             entry_direction = curr_pos
-
-        # Detect exit: positioned → flat
         elif prev_pos != 0 and curr_pos == 0 and entry_spread is not None:
             exit_spread = spread.iloc[i]
             trade_pnl = entry_direction * (exit_spread - entry_spread)
@@ -446,13 +346,7 @@ def plot_results(
     positions: pd.Series,
     cumulative_pnl: pd.Series,
 ):
-    """
-    Generate 4 publication-quality charts:
-    1. Normalized stock prices — shows how the two stocks move together
-    2. Spread over time — the raw signal we're trading
-    3. Z-Score with entry/exit markers — the decision layer
-    4. Cumulative P&L — the bottom line
-    """
+    """4-panel chart: normalized prices, spread, z-score with signals, cumulative P&L."""
     fig, axes = plt.subplots(4, 1, figsize=(14, 16), sharex=True)
     fig.suptitle(
         "Pairs Trading Backtest: HDFC Bank vs ICICI Bank",
@@ -461,8 +355,7 @@ def plot_results(
         y=0.98,
     )
 
-    # --- Plot 1: Normalized Prices ---
-    # Normalize to 100 at start so both stocks are on the same scale
+    # Normalized to 100 at start so both stocks are on the same scale
     ax1 = axes[0]
     norm_hdfc = df["HDFC"] / df["HDFC"].iloc[0] * 100
     norm_icici = df["ICICI"] / df["ICICI"].iloc[0] * 100
@@ -473,7 +366,6 @@ def plot_results(
     ax1.legend(loc="upper left")
     ax1.grid(True, alpha=0.3)
 
-    # --- Plot 2: Spread ---
     ax2 = axes[1]
     ax2.plot(spread.index, spread, color="#2ca02c", linewidth=1.0)
     ax2.axhline(spread.mean(), color="black", linestyle="--", alpha=0.5, label="Mean")
@@ -482,7 +374,6 @@ def plot_results(
     ax2.legend(loc="upper left")
     ax2.grid(True, alpha=0.3)
 
-    # --- Plot 3: Z-Score with Entry/Exit Points ---
     ax3 = axes[2]
     ax3.plot(zscore.index, zscore, color="#9467bd", linewidth=1.0, label="Z-Score")
     ax3.axhline(2.0, color="red", linestyle="--", alpha=0.7, label="Upper threshold (+2)")
@@ -491,47 +382,34 @@ def plot_results(
     ax3.fill_between(zscore.index, 2.0, zscore.max() + 0.5, alpha=0.05, color="red")
     ax3.fill_between(zscore.index, -2.0, zscore.min() - 0.5, alpha=0.05, color="green")
 
-    # Mark entry and exit points
     long_entries = (positions == 1) & (positions.shift(1) != 1)
     short_entries = (positions == -1) & (positions.shift(1) != -1)
     exits = (positions == 0) & (positions.shift(1) != 0)
 
-    ax3.scatter(
-        zscore.index[long_entries], zscore[long_entries],
-        marker="^", color="green", s=80, zorder=5, label="Long entry"
-    )
-    ax3.scatter(
-        zscore.index[short_entries], zscore[short_entries],
-        marker="v", color="red", s=80, zorder=5, label="Short entry"
-    )
-    ax3.scatter(
-        zscore.index[exits], zscore[exits],
-        marker="x", color="black", s=60, zorder=5, label="Exit"
-    )
+    ax3.scatter(zscore.index[long_entries], zscore[long_entries],
+                marker="^", color="green", s=80, zorder=5, label="Long entry")
+    ax3.scatter(zscore.index[short_entries], zscore[short_entries],
+                marker="v", color="red", s=80, zorder=5, label="Short entry")
+    ax3.scatter(zscore.index[exits], zscore[exits],
+                marker="x", color="black", s=60, zorder=5, label="Exit")
 
     ax3.set_ylabel("Z-Score")
     ax3.set_title("Z-Score with Trading Signals")
     ax3.legend(loc="upper left", fontsize=8, ncol=3)
     ax3.grid(True, alpha=0.3)
 
-    # --- Plot 4: Cumulative P&L ---
     ax4 = axes[3]
     ax4.plot(cumulative_pnl.index, cumulative_pnl, color="#d62728", linewidth=1.2)
-    ax4.fill_between(
-        cumulative_pnl.index, 0, cumulative_pnl,
-        where=cumulative_pnl >= 0, alpha=0.15, color="green"
-    )
-    ax4.fill_between(
-        cumulative_pnl.index, 0, cumulative_pnl,
-        where=cumulative_pnl < 0, alpha=0.15, color="red"
-    )
+    ax4.fill_between(cumulative_pnl.index, 0, cumulative_pnl,
+                     where=cumulative_pnl >= 0, alpha=0.15, color="green")
+    ax4.fill_between(cumulative_pnl.index, 0, cumulative_pnl,
+                     where=cumulative_pnl < 0, alpha=0.15, color="red")
     ax4.axhline(0, color="black", linestyle="-", alpha=0.3)
     ax4.set_ylabel("Cumulative P&L (₹)")
     ax4.set_title("Cumulative Profit & Loss")
     ax4.set_xlabel("Date")
     ax4.grid(True, alpha=0.3)
 
-    # Format x-axis dates
     ax4.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
     ax4.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
 
@@ -569,81 +447,35 @@ def print_summary(p_value: float, hedge_ratio: float, results: dict):
 
 
 # =============================================================================
-# Main Execution
+# Main
 # =============================================================================
 
 def main():
-    """
-    Orchestrate the full pairs trading backtest pipeline.
-
-    Flow:
-    1. Fetch historical price data
-    2. Test for cointegration (statistical prerequisite)
-    3. Calculate hedge ratio via OLS regression
-    4. Compute the spread and verify stationarity
-    5. Normalize spread into Z-Scores
-    6. Generate entry/exit signals from Z-Score thresholds
-    7. Backtest: calculate P&L and performance metrics
-    8. Visualize everything
-    9. Print summary report
-
-    Usage:
-        python3 pairs_backtest.py                              # cached CSV, full range
-        python3 pairs_backtest.py --refresh                    # re-download from Yahoo
-        python3 pairs_backtest.py --start 2024-01-01           # from Jan 2024 to latest
-        python3 pairs_backtest.py --start 2024-01-01 --end 2024-12-31  # custom range
-        python3 pairs_backtest.py --end 2025-06-30             # earliest to Jun 2025
-    """
     parser = argparse.ArgumentParser(description="Pairs Trading Backtest")
-    parser.add_argument(
-        "--refresh", action="store_true",
-        help="Re-download fresh price data from Yahoo Finance (ignores cached CSV)"
-    )
-    parser.add_argument(
-        "--start", type=str, default=None,
-        help="Start date for backtest range (YYYY-MM-DD). Default: earliest available"
-    )
-    parser.add_argument(
-        "--end", type=str, default=None,
-        help="End date for backtest range (YYYY-MM-DD). Default: latest available"
-    )
+    parser.add_argument("--refresh", action="store_true",
+                        help="Re-download fresh price data from Yahoo Finance")
+    parser.add_argument("--start", type=str, default=None,
+                        help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end", type=str, default=None,
+                        help="End date (YYYY-MM-DD)")
     args = parser.parse_args()
 
-    # Configuration
     TICKER_1 = "HDFCBANK.NS"
     TICKER_2 = "ICICIBANK.NS"
-    ROLLING_WINDOW = 25        # ~1 trading month for Z-Score
-    ENTRY_THRESHOLD = 2.0      # Enter when Z-Score exceeds ±2 std devs
+    ROLLING_WINDOW = 25    # ~1 trading month
+    ENTRY_THRESHOLD = 2.0  # enter at ±2 std devs
 
-    # Step 1: Fetch data (uses cache unless --refresh is passed)
     df = fetch_data(TICKER_1, TICKER_2, period="3y", refresh=args.refresh,
                     start=args.start, end=args.end)
-
-    # Step 2: Test cointegration
     p_value = test_cointegration(df)
-
-    # Step 3: Calculate hedge ratio
     hedge_ratio = calculate_hedge_ratio(df)
-
-    # Step 4: Calculate spread
     spread = calculate_spread(df, hedge_ratio)
-
-    # Step 5: Calculate Z-Score
     zscore = calculate_zscore(spread, window=ROLLING_WINDOW)
-
-    # Step 6: Generate signals
     positions = generate_signals(zscore, entry_threshold=ENTRY_THRESHOLD)
-
-    # Step 7: Backtest
     results = backtest(df, spread, positions)
 
-    # Step 8: Visualize
-    print("=" * 60)
-    print("STEP 8: Generating Visualizations")
-    print("=" * 60)
+    print("\n--- plots ---")
     plot_results(df, spread, zscore, positions, results["cumulative_pnl"])
-
-    # Step 9: Summary
     print_summary(p_value, hedge_ratio, results)
 
 
